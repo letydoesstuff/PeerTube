@@ -10,7 +10,7 @@ import {
   MVideoPlaylistElementVideoUrl,
   MVideoPlaylistElementVideoUrlPlaylistPrivacy
 } from '@server/types/models/video/video-playlist-element.js'
-import { ScopeOptions, Transaction } from 'sequelize'
+import { FindOptions, Op, QueryTypes, ScopeOptions, Transaction, literal } from 'sequelize'
 import {
   AfterCreate,
   AfterDestroy,
@@ -41,7 +41,9 @@ import { ForAPIOptions, VideoModel, ScopeNames as VideoScopeNames } from './vide
   tableName: 'videoPlaylistElement',
   indexes: [
     {
-      fields: [ 'videoPlaylistId' ]
+      // Playlist elements are sorted by position (with id tie-break)
+      name: 'video_playlist_element_video_playlist_id_position_id',
+      fields: [ 'videoPlaylistId', 'position', 'id' ]
     },
     {
       fields: [ 'videoId' ]
@@ -240,22 +242,58 @@ export class VideoPlaylistElementModel extends SequelizeModel<VideoPlaylistEleme
     return VideoPlaylistElementModel.findOne(query)
   }
 
-  static loadFirstElementWithVideoThumbnail (videoPlaylistId: number): Promise<MVideoPlaylistElementVideoThumbnail> {
-    const query = {
+  // First element of the playlist that anyone can see, to generate the playlist thumbnail from its video
+  static loadFirstVisibleElementWithVideoThumbnail (videoPlaylistId: number): Promise<MVideoPlaylistElementVideoThumbnail> {
+    return VideoPlaylistElementModel.findOne(VideoPlaylistElementModel.buildFirstVisibleElementQuery(videoPlaylistId, true))
+  }
+
+  static loadFirstVisibleElementId (videoPlaylistId: number): Promise<Pick<MVideoPlaylistElement, 'id'>> {
+    return VideoPlaylistElementModel.findOne(VideoPlaylistElementModel.buildFirstVisibleElementQuery(videoPlaylistId, false))
+  }
+
+  private static buildFirstVisibleElementQuery (videoPlaylistId: number, withThumbnails: boolean): FindOptions {
+    return {
+      attributes: withThumbnails ? undefined : [ 'id' ],
       order: getSort('position'),
       where: {
-        videoPlaylistId
+        videoPlaylistId,
+        videoId: {
+          [Op.notIn]: literal('(SELECT "videoId" FROM "videoBlacklist")')
+        }
       },
       include: [
         {
-          model: VideoModel.scope(VideoScopeNames.WITH_THUMBNAILS),
-          required: true
+          model: withThumbnails ? VideoModel.scope(VideoScopeNames.WITH_THUMBNAILS) : VideoModel.unscoped(),
+          attributes: withThumbnails ? undefined : [],
+          required: true,
+          where: {
+            privacy: {
+              [Op.notIn]: [ ...PROTECTED_VIDEO_PRIVACIES ]
+            }
+          }
         }
       ]
     }
+  }
 
-    return VideoPlaylistElementModel
-      .findOne(query)
+  static async listLocalPlaylistIdsWithFirstVisibleVideo (videoId: number) {
+    const query = 'SELECT DISTINCT "element"."videoPlaylistId" AS "id" FROM "videoPlaylistElement" "element" ' +
+      'INNER JOIN "videoPlaylist" ON "videoPlaylist"."id" = "element"."videoPlaylistId" ' +
+      'INNER JOIN "actor" ON "actor"."accountId" = "videoPlaylist"."ownerAccountId" AND "actor"."serverId" IS NULL ' +
+      'WHERE "element"."videoId" = $videoId AND NOT EXISTS (' +
+      'SELECT 1 FROM "videoPlaylistElement" "previous" ' +
+      'INNER JOIN "video" ON "video"."id" = "previous"."videoId" ' +
+      'WHERE "previous"."videoPlaylistId" = "element"."videoPlaylistId" AND "previous"."position" < "element"."position" ' +
+      'AND "video"."privacy" NOT IN (' + [ ...PROTECTED_VIDEO_PRIVACIES ].join(', ') + ') ' +
+      'AND NOT EXISTS (SELECT 1 FROM "videoBlacklist" WHERE "videoBlacklist"."videoId" = "video"."id")' +
+      ')'
+
+    const rows = await VideoPlaylistElementModel.sequelize.query<{ id: number }>(query, {
+      type: QueryTypes.SELECT,
+      bind: { videoId }
+    })
+
+    return rows.map(r => r.id)
   }
 
   // ---------------------------------------------------------------------------
@@ -390,15 +428,21 @@ export class VideoPlaylistElementModel extends SequelizeModel<VideoPlaylistEleme
     // Owned video, don't filter it
     if (accountId && video.VideoChannel.Account.id === accountId) return VideoPlaylistElementType.REGULAR
 
-    // Internal video?
-    if (video.privacy === VideoPrivacy.INTERNAL && accountId) return VideoPlaylistElementType.REGULAR
+    const isUnavailable = video.isBlacklisted() || video.isBlocked()
+
+    // Internal video? A blocked internal video must not be visible to logged in users
+    if (video.privacy === VideoPrivacy.INTERNAL && accountId) {
+      return isUnavailable
+        ? VideoPlaylistElementType.UNAVAILABLE
+        : VideoPlaylistElementType.REGULAR
+    }
 
     // Private, internal and password protected videos cannot be read without appropriate access (ownership, internal)
     if (PROTECTED_VIDEO_PRIVACIES.has(video.privacy)) {
       return VideoPlaylistElementType.PRIVATE
     }
 
-    if (video.isBlacklisted() || video.isBlocked()) return VideoPlaylistElementType.UNAVAILABLE
+    if (isUnavailable) return VideoPlaylistElementType.UNAVAILABLE
 
     return VideoPlaylistElementType.REGULAR
   }

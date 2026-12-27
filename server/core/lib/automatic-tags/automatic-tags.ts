@@ -1,6 +1,13 @@
-import { AutomaticTagPolicyType, AutomaticTagsModeration, BuildObjectAutomaticTagsPayload } from '@peertube/peertube-models'
-import { afterCommitIfTransaction, retryTransactionWrapper } from '@server/helpers/database-utils.js'
-import { sequelizeTypescript } from '@server/initializers/database.js'
+import {
+  AutomaticTagPolicyType,
+  AutomaticTagsModeration,
+  BuildObjectAutomaticTagsPayload,
+  CommentAutomaticTagsTrigger,
+  VideoAutomaticTagsTrigger
+} from '@peertube/peertube-models'
+import { afterCommitIfTransaction, retryTransactionWrapper, runTransaction } from '@server/helpers/database-utils.js'
+import { createLogger } from '@server/helpers/logger.js'
+import { JOB_TTL } from '@server/initializers/constants.js'
 import { getServerAccount } from '@server/models/application/application.js'
 import { AccountAutomaticTagPolicyModel } from '@server/models/automatic-tag/account-automatic-tag-policy.js'
 import { AutomaticTagModel } from '@server/models/automatic-tag/automatic-tag.js'
@@ -18,8 +25,11 @@ import {
   MVideoId
 } from '@server/types/models/index.js'
 import { Transaction } from 'sequelize'
+import { acquireDistributedLock } from '../distributed-lock.js'
 import { CreateJobOptions, CreateJobTypeAndPayload, JobQueue } from '../job-queue/job-queue.js'
 import { AutomaticTagger } from './automatic-tagger.js'
+
+const logger = createLogger('automatic-tags')
 
 export async function setAndSaveCommentAutomaticTags (options: {
   comment: MComment
@@ -67,7 +77,7 @@ export async function setAndSaveVideoAutomaticTags (options: {
   if (Object.keys(automaticTagsByAccount).length === 0) return
 
   await retryTransactionWrapper(() => {
-    return sequelizeTypescript.transaction(async transaction => {
+    return runTransaction(async transaction => {
       const { toCreateItems, toDeleteItems } = await _buildAutomaticTagItems({
         automaticTagsByAccount,
 
@@ -172,14 +182,17 @@ export async function createRebuildAutomaticTagsJob (options: {
 // transaction and are allowed to take a long time (they may analyze the video files or call an external service)
 // ---------------------------------------------------------------------------
 
+// Run it under `runUnderObjectAutomaticTagsLock`
 export async function buildAndSaveVideoAutomaticTags (options: {
   video: Pick<MVideo, 'id' | 'name' | 'description'>
+  trigger: VideoAutomaticTagsTrigger
 }) {
-  const { video } = options
+  const { video, trigger } = options
 
   const automaticTagsByAccount = await new AutomaticTagger().buildVideoAutomaticTags({
     serverAccount: await getServerAccount(),
-    video
+    video,
+    trigger
   })
 
   await setAndSaveVideoAutomaticTags({ video, automaticTagsByAccount })
@@ -189,10 +202,11 @@ export async function buildAndSaveVideoAutomaticTags (options: {
 
 export async function buildAndSaveCommentAutomaticTags (options: {
   comment: MCommentVideo
+  trigger: CommentAutomaticTagsTrigger
   ofServerAccount?: boolean // default true
   ofOwnerAccount?: boolean // default true
 }) {
-  const { comment, ofServerAccount = true, ofOwnerAccount = true } = options
+  const { comment, trigger, ofServerAccount = true, ofOwnerAccount = true } = options
 
   const automaticTagsByAccount = await new AutomaticTagger().buildCommentsAutomaticTags({
     serverAccount: ofServerAccount
@@ -201,7 +215,8 @@ export async function buildAndSaveCommentAutomaticTags (options: {
     ownerAccount: ofOwnerAccount
       ? comment.Video.VideoChannel.Account
       : null,
-    text: comment.text
+    comment,
+    trigger
   })
 
   await setAndSaveCommentAutomaticTags({ comment, automaticTagsByAccount })
@@ -209,19 +224,60 @@ export async function buildAndSaveCommentAutomaticTags (options: {
   return automaticTagsByAccount
 }
 
+export async function runUnderObjectAutomaticTagsLock<T> (
+  options: Pick<BuildObjectAutomaticTagsPayload, 'objectType' | 'objectId'>,
+  fn: () => Promise<T>
+) {
+  const release = await acquireDistributedLock(`${options.objectType}-automatic-tags-${options.objectId}`, {
+    timeoutMs: JOB_TTL['build-object-automatic-tags']
+  })
+
+  try {
+    return await fn()
+  } finally {
+    await release()
+  }
+}
+
 // ---------------------------------------------------------------------------
 
-export function createVideoAutomaticTagsJob (options: {
+export function createVideoAutomaticTagsJob (options: Parameters<typeof createAwaitableVideoAutomaticTagsJob>[0]) {
+  void createAwaitableVideoAutomaticTagsJob(options)
+}
+
+// Same, but resolves when the job has been added to the queue
+// Never resolves if the transaction is rolled back
+export function createAwaitableVideoAutomaticTagsJob (options: {
   video: MVideoId
   moderation: AutomaticTagsModeration
+  trigger: VideoAutomaticTagsTrigger
+  federate?: boolean // default false
   transaction?: Transaction
 }) {
-  const { video, moderation, transaction } = options
+  const { video, moderation, trigger, federate = false, transaction } = options
 
-  createBuildObjectAutomaticTagsJob({
-    payload: { objectType: 'video', objectId: video.id, moderation, notify: null },
+  return createBuildObjectAutomaticTagsJob({
+    payload: { objectType: 'video', objectId: video.id, moderation, notify: null, trigger, federate },
     transaction
   })
+}
+
+export async function waitForVideoAutomaticTagsJob (options: {
+  video: MVideoId
+  trigger: VideoAutomaticTagsTrigger
+  timeoutMs: number
+}) {
+  const { video, trigger, timeoutMs } = options
+
+  try {
+    await JobQueue.Instance.waitForDeduplicatedJob({
+      type: 'build-object-automatic-tags',
+      deduplicationId: buildAutomaticTagsJobDeduplication({ objectType: 'video', objectId: video.id, trigger }).deduplicationId,
+      timeoutMs
+    })
+  } catch (err) {
+    logger.debug('Stop waiting for automatic tags job of video %d.', video.id, { err })
+  }
 }
 
 // Same job, but returned instead of created so the caller can insert it in a job flow
@@ -229,12 +285,13 @@ export function createVideoAutomaticTagsJob (options: {
 export function buildNonDuplicatedVideoAutomaticTagsJob (options: {
   video: MVideoId
   moderation: AutomaticTagsModeration
+  trigger: VideoAutomaticTagsTrigger
 }): CreateJobTypeAndPayload & CreateJobOptions {
-  const { video, moderation } = options
+  const { video, moderation, trigger } = options
 
   return {
     type: 'build-object-automatic-tags',
-    payload: { objectType: 'video', objectId: video.id, moderation, notify: null }
+    payload: { objectType: 'video', objectId: video.id, moderation, notify: null, trigger }
   }
 }
 
@@ -246,31 +303,44 @@ export function createCommentAutomaticTagsJob (options: {
 }) {
   const { comment, moderation, notify, transaction } = options
 
-  createBuildObjectAutomaticTagsJob({
+  void createBuildObjectAutomaticTagsJob({
     payload: { objectType: 'comment', objectId: comment.id, moderation, notify },
     transaction
   })
 }
 
+// The promise resolves when the job has been added to the queue (or failed to be added), after the commit of the transaction
+// It never rejects
 function createBuildObjectAutomaticTagsJob (options: {
   payload: BuildObjectAutomaticTagsPayload
   transaction?: Transaction
 }) {
   const { payload, transaction } = options
 
-  afterCommitIfTransaction(transaction, () => {
-    JobQueue.Instance.createJobAsync({
-      type: 'build-object-automatic-tags',
-      payload,
+  return new Promise<void>(res => {
+    afterCommitIfTransaction(transaction, () => {
+      Promise.resolve()
+        .then(() => {
+          return JobQueue.Instance.createJob({
+            type: 'build-object-automatic-tags',
+            payload,
 
-      ...buildAutomaticTagsJobDeduplication(payload)
+            ...buildAutomaticTagsJobDeduplication(payload)
+          })
+        })
+        .catch(err => logger.error('Cannot create build object automatic tags job.', { err, payload }))
+        .finally(() => res())
     })
   })
 }
 
-function buildAutomaticTagsJobDeduplication (options: Pick<BuildObjectAutomaticTagsPayload, 'objectType' | 'objectId'>) {
+function buildAutomaticTagsJobDeduplication (options: Pick<BuildObjectAutomaticTagsPayload, 'objectType' | 'objectId' | 'trigger'>) {
+  const suffix = options.trigger
+    ? `-${options.trigger}`
+    : ''
+
   return {
-    deduplicationId: `build-object-automatic-tags-${options.objectType}-${options.objectId}`,
+    deduplicationId: `build-object-automatic-tags-${options.objectType}-${options.objectId}${suffix}`,
     deduplicationKeepLastIfActive: true
   }
 }

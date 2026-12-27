@@ -7,9 +7,9 @@ import {
   VideoPrivacyType,
   VideoUpdate
 } from '@peertube/peertube-models'
-import { auditLoggerFactory, getAuditIdFromUser, VideoAuditView } from '@server/helpers/audit-logger.js'
+import { auditLog, AuditLogActor, AuditLogSnapshot, buildVideoAuditEntity } from '@server/lib/audit-log/index.js'
 import { createLogger } from '@server/helpers/logger.js'
-import { sequelizeTypescript } from '@server/initializers/database.js'
+import { runTransaction } from '@server/helpers/database-utils.js'
 import { ScheduleVideoUpdateModel } from '@server/models/video/schedule-video-update.js'
 import { VideoChannelActivityModel } from '@server/models/video/video-channel-activity.js'
 import { VideoPasswordModel } from '@server/models/video/video-password.js'
@@ -19,16 +19,23 @@ import { FilteredModelAttributes } from '@server/types/sequelize.js'
 import { Transaction } from 'sequelize'
 import { sendDeleteVideo } from './activitypub/send/send-delete.js'
 import { changeVideoChannelShare } from './activitypub/share.js'
-import { buildNonDuplicatedFederateVideoJob, isPrivacyForFederation } from './activitypub/videos/index.js'
+import { buildNonDuplicatedFederateVideoJob, isPrivacyForFederation, isStateForFederation } from './activitypub/videos/index.js'
 import { createVideoAutomaticTagsJob } from './automatic-tags/automatic-tags.js'
+import { acquireDistributedLock } from './distributed-lock.js'
 import { CreateJobTypeAndPayload, JobQueue } from './job-queue/job-queue.js'
 import { autoBlacklistVideoIfNeeded } from './video-blacklist.js'
 import { replaceChaptersFromDescriptionIfNeeded } from './video-chapters.js'
 import { VideoPathManager } from './video-path-manager.js'
-import { isNewVideoForSubscription, moveFilesIfPrivacyChanged } from './video-privacy.js'
+import { VideoTokensManager } from './video-tokens-manager.js'
+import { createRegeneratePlaylistThumbnailsJob } from './video-playlist.js'
+import {
+  isNewVideoForSubscription,
+  isVideoInPrivateDirectory,
+  moveFilesIfPrivacyChanged,
+  PROTECTED_VIDEO_PRIVACIES
+} from './video-privacy.js'
 import { setVideoTags } from './video.js'
 
-const auditLogger = auditLoggerFactory('videos')
 const logger = createLogger('video')
 
 export class LocalVideoUpdater {
@@ -38,19 +45,23 @@ export class LocalVideoUpdater {
   private readonly oldPrivacy: VideoPrivacyType
   private readonly hadPrivacyForFederation: boolean
 
-  private readonly oldVideoAuditView: VideoAuditView
+  private readonly auditActor: AuditLogActor | null
+  private readonly oldVideoAuditEntity: AuditLogSnapshot
 
   constructor (options: {
     video: MVideoFull
     user: MUserAccountUrl | null
+    // Null if the update doesn't come from a user action
+    auditActor: AuditLogActor | null
   }) {
     this.user = options.user
+    this.auditActor = options.auditActor
     this.oldVideo = options.video
 
     this.hadPrivacyForFederation = isPrivacyForFederation(this.oldVideo.privacy)
     this.oldPrivacy = this.oldVideo.privacy
 
-    this.oldVideoAuditView = new VideoAuditView(this.oldVideo.toFormattedDetailsJSON())
+    this.oldVideoAuditEntity = auditLog.snapshot(() => buildVideoAuditEntity(this.oldVideo.toFormattedDetailsJSON()))
   }
 
   update (options: Omit<VideoUpdate, 'thumbnailfile' | 'previewfile'> & {
@@ -64,10 +75,14 @@ export class LocalVideoUpdater {
     thumbnails?: MThumbnail[]
     channel?: MChannelBannerAccountDefault
   }) {
-    const videoFileLockReleaser = await VideoPathManager.Instance.lockFiles(this.oldVideo.uuid)
+    const videoUpdateLockReleaser = await acquireDistributedLock('video-update-' + this.oldVideo.uuid)
+
+    const videoFileLockReleaser = this.isFilesMoveNeeded(options.privacy)
+      ? await VideoPathManager.Instance.lockFiles(this.oldVideo.uuid)
+      : undefined
 
     try {
-      const { video, newVideoForSubscription } = await sequelizeTypescript.transaction(async t => {
+      const { video, newVideoForSubscription, revokeVideoTokens, visibilityChanged } = await runTransaction(async t => {
         // Refresh video to prevent concurrent updates
         const video = await VideoModel.loadFull(this.oldVideo.id, t)
 
@@ -87,7 +102,10 @@ export class LocalVideoUpdater {
           'support',
           'description',
           'downloadEnabled',
-          'commentsPolicy'
+          'commentsPolicy',
+          'recommendationScope',
+          'aiUsage',
+          'commercialContent'
         ]
 
         for (const key of keysToUpdate) {
@@ -114,6 +132,8 @@ export class LocalVideoUpdater {
 
         // Privacy update?
         let newVideoForSubscription = false
+        let revokeVideoTokens = false
+        let visibilityChanged = false
 
         if (options.privacy !== undefined) {
           newVideoForSubscription = isNewVideoForSubscription({
@@ -122,13 +142,16 @@ export class LocalVideoUpdater {
             firstPublishedAt: video.firstPublishedAt
           })
 
-          await this.updateVideoPrivacy({
+          const privacyResult = await this.updateVideoPrivacy({
             video,
             privacy: options.privacy,
             passwords: options.videoPasswords,
             hadPrivacyForFederation: this.hadPrivacyForFederation,
             transaction: t
           })
+
+          revokeVideoTokens = privacyResult.revokeVideoTokens
+          visibilityChanged = privacyResult.visibilityChanged
         }
 
         // Force updatedAt attribute change
@@ -214,21 +237,27 @@ export class LocalVideoUpdater {
         })
 
         if (rebuildAutomaticTags) {
-          createVideoAutomaticTagsJob({ video, moderation: 'apply', transaction: t })
+          createVideoAutomaticTagsJob({ video, moderation: 'apply', trigger: 'metadata', transaction: t })
         }
 
-        if (this.user) {
-          auditLogger.update(
-            getAuditIdFromUser(this.user),
-            new VideoAuditView(video.toFormattedDetailsJSON()),
-            this.oldVideoAuditView
+        if (this.auditActor) {
+          auditLog.update(
+            this.auditActor,
+            () => buildVideoAuditEntity(video.toFormattedDetailsJSON()),
+            this.oldVideoAuditEntity,
+            { transaction: t }
           )
         }
 
         logger.info('Video with name %s and uuid %s updated.', video.name, video.uuid)
 
-        return { video, newVideoForSubscription }
+        return { video, newVideoForSubscription, revokeVideoTokens, visibilityChanged }
       })
+
+      if (revokeVideoTokens) await VideoTokensManager.Instance.revokeVideoTokens(video.uuid)
+
+      // Public playlists must not keep the thumbnail of a video that is not visible anymore
+      if (visibilityChanged) createRegeneratePlaylistThumbnailsJob(video)
 
       const nameChanged = exists(options.name)
 
@@ -248,11 +277,12 @@ export class LocalVideoUpdater {
 
       return video
     } finally {
-      videoFileLockReleaser()
+      if (videoFileLockReleaser) videoFileLockReleaser()
+
+      await videoUpdateLockReleaser()
     }
   }
 
-  // Return a boolean indicating if the video is considered as "new" for remote instances in the federation
   private async updateVideoPrivacy (options: {
     video: MVideoFull
     privacy: VideoUpdate['privacy']
@@ -262,22 +292,36 @@ export class LocalVideoUpdater {
   }) {
     const { video, privacy, passwords, hadPrivacyForFederation, transaction } = options
 
+    const oldPrivacy = video.privacy
     const newPrivacy = forceNumber(privacy) as VideoPrivacyType
     this.setVideoPrivacy(video, newPrivacy)
 
+    let revokeVideoTokens = false
+
     // Delete passwords if video is not anymore password protected
-    if (video.privacy === VideoPrivacy.PASSWORD_PROTECTED && newPrivacy !== VideoPrivacy.PASSWORD_PROTECTED) {
+    if (oldPrivacy === VideoPrivacy.PASSWORD_PROTECTED && newPrivacy !== VideoPrivacy.PASSWORD_PROTECTED) {
       await VideoPasswordModel.deleteAllPasswords(video.id, transaction)
     }
 
-    if (newPrivacy === VideoPrivacy.PASSWORD_PROTECTED && exists(passwords)) {
-      await VideoPasswordModel.deleteAllPasswords(video.id, transaction)
-      await VideoPasswordModel.addPasswords(passwords, video.id, transaction)
+    if (newPrivacy === VideoPrivacy.PASSWORD_PROTECTED) {
+      if (oldPrivacy !== VideoPrivacy.PASSWORD_PROTECTED) revokeVideoTokens = true
+
+      if (exists(passwords)) {
+        const passwordsChanged = await VideoPasswordModel.replacePasswords(passwords, video.id, transaction)
+        if (passwordsChanged) revokeVideoTokens = true
+      }
     }
 
     // Unfederate the video if the new privacy is not compatible with federation
     if (hadPrivacyForFederation && !isPrivacyForFederation(video.privacy)) {
       await sendDeleteVideo({ video, deleteForPrivacyChange: true, transaction })
+    }
+
+    return {
+      // The video file tokens of the video must be revoked
+      revokeVideoTokens,
+      // The video became visible or hidden for anonymous users
+      visibilityChanged: PROTECTED_VIDEO_PRIVACIES.has(oldPrivacy) !== PROTECTED_VIDEO_PRIVACIES.has(newPrivacy)
     }
   }
 
@@ -317,12 +361,20 @@ export class LocalVideoUpdater {
     if (video.privacy === VideoPrivacy.PRIVATE && newPrivacy !== VideoPrivacy.PRIVATE) {
       video.publishedAt = new Date()
 
-      if (!video.firstPublishedAt) {
+      // A video that is still processed (transcoding, import, duplication...) is published at the end of its processing
+      // Don't set its first publication date now, or it would not be considered as a new video then
+      if (!video.firstPublishedAt && isStateForFederation(video.state)) {
         video.firstPublishedAt = video.publishedAt
       }
     }
 
     video.privacy = newPrivacy
+  }
+
+  private isFilesMoveNeeded (privacy: VideoUpdate['privacy']) {
+    if (privacy === undefined || !exists(this.oldPrivacy)) return false
+
+    return isVideoInPrivateDirectory(forceNumber(privacy) as VideoPrivacyType) !== isVideoInPrivateDirectory(this.oldPrivacy)
   }
 
   private async rebuildHLSInfoHashesIfNeeded (options: {

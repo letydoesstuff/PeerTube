@@ -1,4 +1,5 @@
 import { getSanitizeSVGOptions } from '@peertube/peertube-core-utils'
+import { HttpStatusCode } from '@peertube/peertube-models'
 import { buildUUID, getLowercaseExtension } from '@peertube/peertube-node-utils'
 import { copy, remove } from 'fs-extra/esm'
 import { readFile, writeFile } from 'fs/promises'
@@ -7,6 +8,37 @@ import sharp, { type Metadata, type Sharp } from 'sharp'
 import { createLogger } from './logger.js'
 
 const logger = createLogger()
+// SVG files are sanitized by processSVG()
+const IMAGE_LOADERS: { [extension: string]: string } = {
+  '.jpg': 'VipsForeignLoadJpeg',
+  '.jpeg': 'VipsForeignLoadJpeg',
+  '.png': 'VipsForeignLoadPng',
+  '.gif': 'VipsForeignLoadNsgif',
+  '.webp': 'VipsForeignLoadWebp',
+  '.avif': 'VipsForeignLoadHeif',
+  '.heic': 'VipsForeignLoadHeif',
+  '.tif': 'VipsForeignLoadTiff',
+  '.tiff': 'VipsForeignLoadTiff',
+  '.jxl': 'VipsForeignLoadJxl'
+}
+
+const MAX_INPUT_PIXELS = 8192 * 8192
+
+sharp.block({ operation: [ 'VipsForeignLoad' ] })
+sharp.unblock({ operation: [ ...new Set(Object.values(IMAGE_LOADERS)) ] })
+
+export function isDecodableImageExtension (extension: string) {
+  return !!IMAGE_LOADERS[extension.toLowerCase()]
+}
+
+export class InvalidImageError extends Error {
+  status = HttpStatusCode.BAD_REQUEST_400
+
+  constructor (message: string) {
+    super(message)
+    this.name = 'InvalidImageError'
+  }
+}
 
 export function generateImageFilename (extension = '.jpg') {
   return buildUUID() + extension
@@ -52,6 +84,10 @@ export async function processImage (options: {
     throw new Error('SVG images must be sanitized using processSVG(), not processImage().')
   }
 
+  if (!isDecodableImageExtension(getLowercaseExtension(destination))) {
+    throw new Error(`Image destination ${destination} must have an image extension.`)
+  }
+
   logger.debug('Processing image %s to %s.', path, destination)
 
   await sharpProcessor({ path, destination, newSize, inputExt: extension, animated: extension.toLowerCase() === '.gif' })
@@ -61,8 +97,25 @@ export async function processImage (options: {
   logger.debug('Finished processing image %s to %s.', path, destination)
 }
 
+// Process images one after the other: each task decodes the source image, that can use a lot of memory
+export async function processImagesOrCleanup<T> (tasks: { destination: string, process: () => Promise<T> }[]) {
+  const results: T[] = []
+
+  try {
+    for (const task of tasks) {
+      results.push(await task.process())
+    }
+  } catch (err) {
+    await Promise.all(tasks.map(t => remove(t.destination)))
+
+    throw err
+  }
+
+  return results
+}
+
 export async function getImageSize (path: string) {
-  const metadata = await sharp(path).metadata()
+  const metadata = await getMetadata(sharp(path, { limitInputPixels: MAX_INPUT_PIXELS }))
 
   return {
     width: metadata.width,
@@ -108,7 +161,20 @@ async function sharpProcessor (options: {
     animated
   })
 
-  const metadata = await sharpInstance.metadata()
+  let metadata: Metadata
+
+  try {
+    metadata = await getMetadata(sharpInstance)
+  } catch (err) {
+    // With animation, the pixel limit applies to all the frames: retry with the first one only
+    if (animated) {
+      logger.info('Cannot read animated image ' + path + ', skipping animation', { err })
+
+      return sharpProcessor({ ...options, animated: false })
+    }
+
+    throw err
+  }
 
   if (animated && metadata.pages > 200) {
     logger.info('Too much frames in animated image ' + path + ', skipping animation')
@@ -136,6 +202,14 @@ async function sharpProcessor (options: {
     await autoResize({ sharpInstance, metadata, newSize, destination })
   } else {
     await writeSharp({ sharpInstance, destination })
+  }
+}
+
+async function getMetadata (sharpInstance: Sharp) {
+  try {
+    return await sharpInstance.metadata()
+  } catch (err) {
+    throw new InvalidImageError('Cannot read image: ' + err.message)
   }
 }
 
@@ -206,7 +280,7 @@ function buildSharp (options: {
 }) {
   const { inputBuffer, animated } = options
 
-  return sharp(inputBuffer, { animated })
+  return sharp(inputBuffer, { animated, limitInputPixels: MAX_INPUT_PIXELS })
 }
 
 function writeSharp (options: {

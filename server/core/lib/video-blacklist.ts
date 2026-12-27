@@ -7,9 +7,8 @@ import {
   VideoBlacklistType,
   VideoBlacklistType_Type
 } from '@peertube/peertube-models'
-import { afterCommitIfTransaction } from '@server/helpers/database-utils.js'
+import { afterCommitIfTransaction, runTransaction } from '@server/helpers/database-utils.js'
 import { englishLanguage, t } from '@server/helpers/i18n.js'
-import { sequelizeTypescript } from '@server/initializers/database.js'
 import { getServerAccount } from '@server/models/application/application.js'
 import { AccountAutomaticTagPolicyModel } from '@server/models/automatic-tag/account-automatic-tag-policy.js'
 import {
@@ -30,6 +29,7 @@ import { isPrivacyForFederation, scheduleVideoFederation } from './activitypub/v
 import { LiveManager } from './live/live-manager.js'
 import { Notifier } from './notifier/index.js'
 import { Hooks } from './plugins/hooks.js'
+import { createRegeneratePlaylistThumbnailsJob } from './video-playlist.js'
 
 const logger = createLogger('blacklist')
 
@@ -120,9 +120,27 @@ export async function autoBlacklistVideoByAutoTagPolicyIfNeeded (options: {
     type: VideoBlacklistType.AUTO_BY_AUTO_TAG_POLICY
   })
 
+  // The video may already be public
+  await _unpublishAutoBlockedVideo(video, transaction)
+
   logger.info('Video %s auto-blocked by its automatic tags.', video.uuid)
 
   return true
+}
+
+async function _unpublishAutoBlockedVideo (video: MVideoWithRights, transaction?: Transaction) {
+  if (!video.isLocal()) return
+
+  if (isPrivacyForFederation(video.privacy)) {
+    await sendDeleteVideo({ video, transaction })
+  }
+
+  if (video.isLive) {
+    afterCommitIfTransaction(transaction, () => {
+      LiveManager.Instance.stopSessionOfVideo({ videoUUID: video.uuid, error: LiveVideoError.BLACKLISTED })
+        .catch(err => logger.error('Cannot stop session of auto-blocked live %s.', video.uuid, { err }))
+    })
+  }
 }
 
 // Called by the `build-object-automatic-tags` job for a video that has been auto blocked while waiting for its tags
@@ -153,6 +171,47 @@ export async function resolvePendingAutoTagBlacklist (options: {
   logger.info('Removed auto-blocking of video %s: its automatic tags do not match any auto block policy.', video.uuid)
 }
 
+// ---------------------------------------------------------------------------
+
+export async function releaseAutoBlacklistOnOwnershipChangeIfNeeded (options: {
+  // Video with its new channel
+  video: MVideoWithRights
+  nextOwner: MUser
+  transaction: Transaction
+}): Promise<MVideoBlacklist> {
+  const { video, nextOwner, transaction } = options
+
+  if (!video.VideoBlacklist || !nextOwner || !video.isLocal()) return undefined
+
+  // The blacklist loaded with the video does not have its type
+  const videoBlacklist = await VideoBlacklistModel.loadByVideoId(video.id, transaction)
+  if (videoBlacklist?.type !== VideoBlacklistType.AUTO_BY_INSTANCE_POLICY) return undefined
+
+  const release = await Hooks.wrapFun(
+    _releaseAutoBlacklistOnOwnershipChangeNeeded,
+    { video, videoBlacklist, nextOwner },
+    'filter:video.ownership-change.release-auto-blacklist.result'
+  )
+  if (!release) return undefined
+
+  await _removeBlacklist(videoBlacklist, video, transaction)
+  await _notifyVideoReleasedFromAutoBlacklist(video, transaction)
+
+  logger.info('Removed auto-blocking of video %s after its ownership change to %s.', video.uuid, nextOwner.username)
+
+  return videoBlacklist
+}
+
+function _releaseAutoBlacklistOnOwnershipChangeNeeded (options: {
+  video: MVideoWithRights
+  videoBlacklist: MVideoBlacklist
+  nextOwner: MUser
+}) {
+  return _canBypassInstanceAutoBlacklist(options.nextOwner)
+}
+
+// ---------------------------------------------------------------------------
+
 async function _autoBlacklist (options: {
   video: MVideoWithBlacklistLight
   notify: boolean
@@ -162,13 +221,13 @@ async function _autoBlacklist (options: {
 }) {
   const { video, notify, user, transaction, type } = options
 
-  const [ videoBlacklist ] = await VideoBlacklistModel.findOrCreate<MVideoBlacklistVideo>({
+  const [ videoBlacklist, created ] = await VideoBlacklistModel.findOrCreate<MVideoBlacklistVideo>({
     where: {
       videoId: video.id
     },
     defaults: {
       videoId: video.id,
-      unfederated: true,
+      unfederated: video.isLocal(),
       reason: t('The video has been automatically blocked. A moderator review is required.', user?.getLanguage() ?? englishLanguage),
 
       type
@@ -181,6 +240,10 @@ async function _autoBlacklist (options: {
 
   if (notify) {
     afterCommitIfTransaction(transaction, () => Notifier.Instance.notifyOnVideoAutoBlacklist(videoBlacklist))
+  }
+
+  if (created) {
+    afterCommitIfTransaction(transaction, () => createRegeneratePlaylistThumbnailsJob(video))
   }
 
   logger.info('Video %s auto-blacklisted.', video.uuid)
@@ -198,9 +261,13 @@ function _autoBlacklistByInstancePolicyNeeded (parameters: {
   if (!CONFIG.AUTO_BLACKLIST.VIDEOS.OF_USERS.ENABLED || !user) return false
   if (isRemote || (isNew === false && isNewFile === false)) return false
 
-  if (user.hasRight(UserRight.MANAGE_VIDEO_BLACKLIST) || user.hasAdminFlag(UserAdminFlag.BYPASS_VIDEO_AUTO_BLACKLIST)) return false
+  if (_canBypassInstanceAutoBlacklist(user)) return false
 
   return true
+}
+
+function _canBypassInstanceAutoBlacklist (user: MUser) {
+  return user.hasRight(UserRight.MANAGE_VIDEO_BLACKLIST) || user.hasAdminFlag(UserAdminFlag.BYPASS_VIDEO_AUTO_BLACKLIST)
 }
 
 async function _shouldHoldForAutoTagPolicy (options: {
@@ -258,6 +325,8 @@ export async function blacklistVideo (videoInstance: MVideoAccountLight, options
   })
   blacklist.Video = videoInstance
 
+  createRegeneratePlaylistThumbnailsJob(videoInstance)
+
   if (options.unfederate === true && videoInstance.isLocal() && isPrivacyForFederation(videoInstance.privacy)) {
     await sendDeleteVideo({ video: videoInstance, transaction: undefined })
   }
@@ -268,6 +337,8 @@ export async function blacklistVideo (videoInstance: MVideoAccountLight, options
   }
 
   Notifier.Instance.notifyOnVideoBlacklist(blacklist)
+
+  return blacklist
 }
 
 export async function unblacklistVideo (videoBlacklist: MVideoBlacklist, video: MVideoWithRights) {
@@ -288,6 +359,8 @@ function _removeBlacklist (videoBlacklist: MVideoBlacklist, video: MVideoWithRig
     await videoBlacklist.destroy({ transaction: t })
     video.VideoBlacklist = undefined
 
+    afterCommitIfTransaction(t, () => createRegeneratePlaylistThumbnailsJob(video))
+
     // Re federate the video
     if (unfederated === true) {
       scheduleVideoFederation({ video, transaction: t })
@@ -298,7 +371,7 @@ function _removeBlacklist (videoBlacklist: MVideoBlacklist, video: MVideoWithRig
 
   if (transaction) return run(transaction)
 
-  return sequelizeTypescript.transaction(run)
+  return runTransaction(run)
 }
 
 async function _notifyVideoReleasedFromAutoBlacklist (video: MVideoWithRights, transaction?: Transaction) {

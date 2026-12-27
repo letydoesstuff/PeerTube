@@ -1,4 +1,4 @@
-import { isIdOrUUIDValid, toCompleteUUID } from '@server/helpers/custom-validators/misc.js'
+import { isIdOrUUIDValid, isUUIDValid, toCompleteUUID } from '@server/helpers/custom-validators/misc.js'
 import express from 'express'
 import { param, validationResult } from 'express-validator'
 import { createLogger } from '../../../helpers/logger.js'
@@ -24,7 +24,7 @@ function areValidationErrors (
       {
         body: omitBodyLog
           ? 'omitted'
-          : req.body,
+          : omitCurrentPassword(req.body),
         params: req.params,
         query: req.query,
         files: req.files,
@@ -58,6 +58,14 @@ function isValidVideoIdParam (paramName: string) {
     .custom(isIdOrUUIDValid).withMessage('Should have a valid video id (id, short UUID or UUID)')
 }
 
+// Don't accept the numeric id, to not allow to enumerate videos
+// Use it on endpoints that don't check if the user can see the video
+function isValidVideoUUIDParam (paramName: string) {
+  return param(paramName)
+    .customSanitizer(toCompleteUUID)
+    .custom(isUUIDValid).withMessage('Should have a valid video UUID (short UUID or UUID)')
+}
+
 function isValidPlaylistIdParam (paramName: string) {
   return param(paramName)
     .customSanitizer(toCompleteUUID)
@@ -66,8 +74,17 @@ function isValidPlaylistIdParam (paramName: string) {
 
 // ---------------------------------------------------------------------------
 
+function omitCurrentPassword (body: any) {
+  if (!body || typeof body !== 'object' || body.currentPassword === undefined) return body
+
+  return { ...body, currentPassword: 'omitted' }
+}
+
+// ---------------------------------------------------------------------------
+
 export {
   areValidationErrors,
   isValidPlaylistIdParam,
-  isValidVideoIdParam
+  isValidVideoIdParam,
+  isValidVideoUUIDParam
 }

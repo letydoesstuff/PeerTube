@@ -1,7 +1,7 @@
-import { randomInt } from '@peertube/peertube-core-utils'
+import { randomInt, redactUrlCredentials } from '@peertube/peertube-core-utils'
 import { VideoResolution, VideoResolutionType } from '@peertube/peertube-models'
 import { CONFIG } from '@server/initializers/config.js'
-import { execa, Options as ExecaNodeOptions } from 'execa'
+import { execa, ExecaError, Options as ExecaNodeOptions } from 'execa'
 import { ensureDir, pathExists } from 'fs-extra/esm'
 import { chmod, writeFile } from 'fs/promises'
 import { dirname, join } from 'path'
@@ -16,15 +16,68 @@ type ProcessOptions = Pick<ExecaNodeOptions, 'cwd' | 'maxBuffer'>
 
 const youtubeDLBinaryPath = join(CONFIG.STORAGE.BIN_DIR, CONFIG.IMPORT.VIDEOS.HTTP.YOUTUBE_DL_RELEASE.NAME)
 
+// Its message is displayed to users, so redact a few things
+export class YoutubeDLCLIError extends Error {
+  // To detect the error type (unavailable video, rate limit...)
+  readonly stderr: string
+
+  static fromExecaError (err: ExecaError, options: { timedOut: boolean }) {
+    // The original error is kept as cause for the logs
+    this.redactError(err)
+
+    const stderr = typeof err.stderr === 'string'
+      ? err.stderr
+      : ''
+
+    return new YoutubeDLCLIError({ message: this.buildMessage(err, stderr, options.timedOut), stderr, cause: err })
+  }
+
+  private static redactError (err: unknown, depth = 0) {
+    if (!err || typeof err !== 'object' || depth > 3) return
+
+    for (const key of Object.getOwnPropertyNames(err)) {
+      if (key === 'cause') continue
+
+      const value = err[key]
+
+      if (typeof value === 'string') {
+        err[key] = redactUrlCredentials(value)
+      } else if (Array.isArray(value)) {
+        err[key] = value.map(v => typeof v === 'string' ? redactUrlCredentials(v) : v)
+      }
+    }
+
+    this.redactError((err as Error).cause, depth + 1)
+  }
+
+  private static buildMessage (err: ExecaError, stderr: string, timedOut: boolean) {
+    if (timedOut) return 'youtube-dl did not finish before the import timeout'
+    if (err.isMaxBuffer) return 'youtube-dl output is too large'
+
+    const errorLines = stderr.split(/\r?\n/).filter(line => line.startsWith('ERROR:'))
+    if (errorLines.length !== 0) return errorLines.join('\n')
+
+    if (typeof err.exitCode === 'number') return `youtube-dl exited with code ${err.exitCode}`
+
+    return 'Cannot run youtube-dl'
+  }
+
+  private constructor (options: { message: string, stderr: string, cause: Error }) {
+    super(options.message, { cause: options.cause })
+
+    this.stderr = options.stderr
+  }
+}
+
 export class YoutubeDLCLI {
-  static async safeGet () {
+  static async safeGet (options: { cookiesPath?: string } = {}) {
     if (!await pathExists(youtubeDLBinaryPath)) {
       await ensureDir(dirname(youtubeDLBinaryPath))
 
       await this.updateYoutubeDLBinary()
     }
 
-    return new YoutubeDLCLI()
+    return new YoutubeDLCLI(options.cookiesPath)
   }
 
   static async updateYoutubeDLBinary () {
@@ -110,7 +163,7 @@ export class YoutubeDLCLI {
     ]).join('/')
   }
 
-  private constructor () {
+  private constructor (private readonly cookiesPath?: string) {
   }
 
   download (options: {
@@ -119,10 +172,15 @@ export class YoutubeDLCLI {
     output: string
     processOptions: ProcessOptions
     timeout?: number
+    maxFileSize?: number // In bytes
     additionalYoutubeDLArgs?: string[]
   }) {
     let args = options.additionalYoutubeDLArgs || []
     args = args.concat([ '--merge-output-format', 'mp4', '-f', options.format, '-o', options.output ])
+
+    if (Number.isFinite(options.maxFileSize)) {
+      args = args.concat([ '--max-filesize', Math.max(0, Math.floor(options.maxFileSize)) + '' ])
+    }
 
     return this.run({
       url: options.url,
@@ -216,23 +274,35 @@ export class YoutubeDLCLI {
 
     let completeArgs = this.wrapWithJSRuntimeOptions(args)
     completeArgs = this.wrapWithProxyOptions(completeArgs)
-    completeArgs = await this.wrapWithCookiesOptions(completeArgs)
+    completeArgs = this.wrapWithCookiesOptions(completeArgs)
     completeArgs = this.wrapWithIPOptions(completeArgs)
     completeArgs = this.wrapWithFFmpegOptions(completeArgs)
 
     const subProcessBinary = CONFIG.IMPORT.VIDEOS.HTTP.YOUTUBE_DL_RELEASE.PYTHON_PATH || youtubeDLBinaryPath
-    const subProcessArgs = [ ...completeArgs, url ]
+    const subProcessArgs = [ ...completeArgs, '--', url ]
     if (subProcessBinary !== youtubeDLBinaryPath) subProcessArgs.unshift(youtubeDLBinaryPath)
 
     const subProcess = execa(subProcessBinary, subProcessArgs, processOptions)
 
+    let timedOut = false
     if (timeout) {
-      setTimeout(() => subProcess.kill(), timeout)
+      setTimeout(() => {
+        timedOut = true
+        subProcess.kill()
+      }, timeout)
     }
 
-    const output = await subProcess
+    let output: Awaited<typeof subProcess>
 
-    logger.debug('Run youtube-dl command.', { command: output.command })
+    try {
+      output = await subProcess
+    } catch (err) {
+      if (err instanceof ExecaError) throw YoutubeDLCLIError.fromExecaError(err, { timedOut })
+
+      throw err
+    }
+
+    logger.debug('Run youtube-dl command.', { command: redactUrlCredentials(output.command) })
 
     return output.stdout
       ? output.stdout.trim().split(/\r?\n/)
@@ -251,17 +321,18 @@ export class YoutubeDLCLI {
     const config = CONFIG.IMPORT.VIDEOS.HTTP.PROXIES
     const configProxyEnabled = Array.isArray(config) && config.length !== 0
 
-    if (configProxyEnabled || isProxyEnabled()) {
-      const proxy = configProxyEnabled
-        ? config[randomInt(0, config.length)]
-        : getProxy()
+    if (!configProxyEnabled && !isProxyEnabled()) return args
 
-      logger.debug('Using proxy %s for YoutubeDL', proxy)
+    let proxy = configProxyEnabled
+      ? config[randomInt(0, config.length)]
+      : getProxy()
 
-      return [ '--proxy', proxy ].concat(args)
-    }
+    // youtube-dl defaults to http: add the scheme so the credentials are redacted
+    if (!proxy.includes('://')) proxy = 'http://' + proxy
 
-    return args
+    logger.debug('Using proxy %s for YoutubeDL', redactUrlCredentials(proxy))
+
+    return [ '--proxy', proxy ].concat(args)
   }
 
   private wrapWithIPOptions (args: string[]) {
@@ -274,25 +345,12 @@ export class YoutubeDLCLI {
     return args
   }
 
-  private async wrapWithCookiesOptions (args: string[]) {
-    if (!CONFIG.IMPORT.VIDEOS.HTTP.COOKIES.ENABLED) {
-      return args
-    }
+  private wrapWithCookiesOptions (args: string[]) {
+    if (!this.cookiesPath) return args
 
-    const cookiesPath = join(CONFIG.STORAGE.TMP_PERSISTENT_DIR, 'youtube-cookies.txt')
+    logger.debug('Using cookies file %s for YoutubeDL', this.cookiesPath)
 
-    if (!await pathExists(cookiesPath)) {
-      logger.error(
-        'yt-dlp cookies are enabled but the cookies file %s does not exist. Continuing without cookies.',
-        cookiesPath
-      )
-
-      return args
-    }
-
-    logger.debug('Using cookies file %s for YoutubeDL', cookiesPath)
-
-    return [ '--cookies', cookiesPath ].concat(args)
+    return [ '--cookies', this.cookiesPath ].concat(args)
   }
 
   private wrapWithFFmpegOptions (args: string[]) {

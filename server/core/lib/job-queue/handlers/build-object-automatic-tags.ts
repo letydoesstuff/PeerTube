@@ -1,14 +1,12 @@
 import { BuildObjectAutomaticTagsPayload } from '@peertube/peertube-models'
-import { afterCommitIfTransaction, retryTransactionWrapper } from '@server/helpers/database-utils.js'
+import { afterCommitIfTransaction, retryTransactionWrapper, runTransaction } from '@server/helpers/database-utils.js'
 import { createLogger } from '@server/helpers/logger.js'
-import { sequelizeTypescript } from '@server/initializers/database.js'
-import { buildAndSaveCommentAutomaticTags, buildAndSaveVideoAutomaticTags } from '@server/lib/automatic-tags/automatic-tags.js'
+import { buildAndSaveCommentAutomaticTags, runUnderObjectAutomaticTagsLock } from '@server/lib/automatic-tags/automatic-tags.js'
+import { buildVideoAutomaticTagsAndModerate } from '@server/lib/automatic-tags/video-automatic-tags-moderation.js'
 import { Notifier } from '@server/lib/notifier/index.js'
-import { autoBlacklistVideoByAutoTagPolicyIfNeeded, resolvePendingAutoTagBlacklist } from '@server/lib/video-blacklist.js'
 import { approveComment, getCommentHoldStatus } from '@server/lib/video-comment.js'
 import { UserModel } from '@server/models/user/user.js'
 import { VideoCommentModel } from '@server/models/video/video-comment.js'
-import { VideoModel } from '@server/models/video/video.js'
 import { Job } from 'bullmq'
 
 const logger = createLogger('job-queue')
@@ -20,42 +18,26 @@ export async function processBuildObjectAutomaticTags (job: Job): Promise<void> 
 
   logger.info('Processing build automatic tags of %s %d in job %s.', payload.objectType, payload.objectId, job.id)
 
-  if (payload.objectType === 'video') await buildOfVideo(payload)
-  else await buildOfComment(payload)
+  await runUnderObjectAutomaticTagsLock(payload, () => {
+    if (payload.objectType === 'video') return buildOfVideo(payload)
+
+    return buildOfComment(payload)
+  })
 
   logger.info('Processed build automatic tags of %s %d in job %s.', payload.objectType, payload.objectId, job.id)
 }
 
 // ---------------------------------------------------------------------------
 
-async function buildOfVideo (payload: BuildObjectAutomaticTagsPayload) {
-  // Auto taggers only need the id/name/description: plugins load/analyze anything else (files included) themselves
-  const video = await VideoModel.load(payload.objectId)
-  if (!video) {
-    logger.info('Do not build automatic tags of video %d that does not exist anymore.', payload.objectId)
-    return
-  }
-
-  const automaticTagsByAccount = await buildAndSaveVideoAutomaticTags({ video })
-
-  if (payload.moderation === 'none') return
-
-  // Building the tags can take a long time: reload the video and apply the moderation decision against its current
-  // state, all in a single retried transaction
-  await retryTransactionWrapper(() =>
-    sequelizeTypescript.transaction(async t => {
-      const videoReloaded = await VideoModel.loadWithRights(payload.objectId, t)
-      if (!videoReloaded) return
-
-      if (payload.moderation === 'apply') {
-        const user = await UserModel.loadByAccountId(videoReloaded.VideoChannel.accountId, t)
-
-        await autoBlacklistVideoByAutoTagPolicyIfNeeded({ video: videoReloaded, user, automaticTagsByAccount, transaction: t })
-      } else {
-        await resolvePendingAutoTagBlacklist({ video: videoReloaded, automaticTagsByAccount, transaction: t })
-      }
-    })
-  )
+// Called under the automatic tags lock of the object
+function buildOfVideo (payload: BuildObjectAutomaticTagsPayload) {
+  return buildVideoAutomaticTagsAndModerate({
+    videoId: payload.objectId,
+    moderation: payload.moderation,
+    // TODO: remove `?? ...` in PeerTube v10
+    trigger: payload.trigger ?? 'new-file',
+    federate: payload.federate
+  })
 }
 
 async function buildOfComment (payload: BuildObjectAutomaticTagsPayload) {
@@ -65,7 +47,7 @@ async function buildOfComment (payload: BuildObjectAutomaticTagsPayload) {
     return
   }
 
-  const automaticTagsByAccount = await buildAndSaveCommentAutomaticTags({ comment })
+  const automaticTagsByAccount = await buildAndSaveCommentAutomaticTags({ comment, trigger: 'new-comment' })
 
   // A comment is federated as soon as it is created, so it is only held while waiting for its tags
   if (payload.moderation !== 'release-hold') return
@@ -73,7 +55,7 @@ async function buildOfComment (payload: BuildObjectAutomaticTagsPayload) {
   // Building the tags can take a long time: reload the comment and apply the moderation decision against its current
   // state (a moderator may already have approved/rejected it), all in a single retried transaction
   await retryTransactionWrapper(() =>
-    sequelizeTypescript.transaction(async t => {
+    runTransaction(async t => {
       const commentReloaded = await VideoCommentModel.loadByIdAndPopulateVideoAndAccountAndReply(payload.objectId, t)
       if (!commentReloaded || commentReloaded.isDeleted()) return
 

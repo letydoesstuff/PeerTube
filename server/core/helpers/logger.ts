@@ -3,14 +3,16 @@ import { arrayify } from '@peertube/peertube-core-utils'
 import { isShortUUID, isTestOrDevInstance } from '@peertube/peertube-node-utils'
 import { AsyncLocalStorage } from 'async_hooks'
 import { stat } from 'fs/promises'
+import { hostname } from 'os'
 import { join } from 'path'
 import { format as sqlFormat } from 'sql-formatter'
 import { isatty } from 'tty'
-import { createLogger as createWinstonLogger, format, transport, transports } from 'winston'
+import { createLogger as createWinstonLogger, format, Logger, transport, transports } from 'winston'
 import { FileTransportOptions } from 'winston/lib/winston/transports/index.js'
 import { isMainThread } from 'worker_threads'
 import { CONFIG } from '../initializers/config.js'
 import { LOG_FILENAME } from '../initializers/constants.js'
+import { getProcessRole } from '../initializers/process-role.js'
 import { toCompleteUUID } from './custom-validators/misc.js'
 
 const label = CONFIG.WEBSERVER.HOSTNAME + ':' + CONFIG.WEBSERVER.PORT
@@ -48,10 +50,31 @@ export const labelFormatter: (suffix?: string) => ReturnType<typeof format.print
   })
 }
 
-export function buildWinstonLogger (options: {
-  labelSuffix?: string
-} = {}) {
-  const { labelSuffix } = options
+const processTags: LoggerTag[] = [ getProcessRole(), hostname() + ':' + CONFIG.LISTEN.PORT ]
+
+const processTagsFormat = format(info => {
+  // Copy: tags may be the array of the async logger context, that we must not mutate
+  info.tags = info.tags
+    ? [ ...arrayify(info.tags as LoggerTag | LoggerTag[]), ...processTags ]
+    : processTags.slice()
+
+  return info
+})
+
+const labelWithSuffixFormat = format(info => {
+  const { labelSuffix } = info
+
+  if (labelSuffix) {
+    info.label = `${label} ${labelSuffix}`
+    delete info.labelSuffix
+  } else {
+    info.label = label
+  }
+
+  return info
+})
+
+function buildWinstonLogger () {
   const loggerTransports: transport[] = []
 
   const formatters = [
@@ -110,7 +133,8 @@ export function buildWinstonLogger (options: {
       }
       : undefined,
     format: format.combine(
-      labelFormatter(labelSuffix),
+      labelWithSuffixFormat(),
+      processTagsFormat(),
       format.splat()
     ),
     transports: loggerTransports
@@ -118,6 +142,25 @@ export function buildWinstonLogger (options: {
 }
 
 const rootWinstonLogger = buildWinstonLogger()
+
+// For code that needs a raw winston logger (plugins, libraries): reuse the root transport (avoid multiple file transports on the same file)
+export function buildWinstonChildLogger (labelSuffix: string) {
+  return rootWinstonLogger.child({ labelSuffix })
+}
+
+// Flush the logger so the file transport finishes its writes
+export function flushLogs (options: { timeoutMs?: number } = {}) {
+  const { timeoutMs = 2000 } = options
+
+  const transportsFinished = rootWinstonLogger.transports.map(t => new Promise<void>(res => t.once('finish', () => res())))
+
+  rootWinstonLogger.end()
+
+  return Promise.race([
+    Promise.all(transportsFinished).then(() => undefined),
+    new Promise<void>(res => setTimeout(res, timeoutMs).unref())
+  ])
+}
 
 // ---------------------------------------------------------------------------
 // Logger tags
@@ -213,7 +256,7 @@ const isLevelEnabled = (level: string) => {
   return enabled
 }
 
-function buildPeerTubeLogger (winstonLogger: ReturnType<typeof buildWinstonLogger>, boundTags: LoggerTag[]): PeerTubeLogger {
+function buildPeerTubeLogger (winstonLogger: Logger, boundTags: LoggerTag[]): PeerTubeLogger {
   const write = (level: string, args: any[]) => {
     if (!isLevelEnabled(level)) return
 
@@ -332,8 +375,12 @@ export type StaticLoggerTag =
   | 'channel-synchronization'
   | 'chapter'
   | 'cleaner'
+  | 'config'
   | 'create'
+  | 'custom-config'
+  | 'database-replicas'
   | 'debug-controller'
+  | 'distributed-lock'
   | 'download'
   | 'embed-privacy'
   | 'ffmpeg'
@@ -343,6 +390,8 @@ export type StaticLoggerTag =
   | 'job'
   | 'lazy-load'
   | 'live'
+  | 'local-files'
+  | 'migration-scripts'
   | 'move-file-system'
   | 'move-object-storage'
   | 'muxing'
@@ -359,6 +408,7 @@ export type StaticLoggerTag =
   | 'runner'
   | 'schedulers'
   | 'share'
+  | 'staging'
   | 'stats'
   | 'storyboard'
   | 'studio'
@@ -372,6 +422,8 @@ export type StaticLoggerTag =
   | 'user-import'
   | 'users'
   | 'video-download'
+  | 'video-duplicate'
+  | 'video-files-lifecycle'
   | 'video-path-manager'
   | 'video-privacy'
   | 'video-state'

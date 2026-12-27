@@ -5,6 +5,7 @@ import {
   PlayerMode,
   PlayerTheme,
   PlayerVideoSettings,
+  ResultList,
   Storyboard,
   Video,
   VideoCaption,
@@ -33,6 +34,7 @@ import { PeerTubePlugin } from './peertube-plugin'
 import { PlayerHTML } from './player-html'
 import { PlaylistTracker } from './playlist-tracker'
 import { Translations } from './translations'
+import { parseOptionalJSONResponse } from './http-response'
 import { getBackendUrl } from './url'
 import { VideoFetcher } from './video-fetcher'
 
@@ -281,7 +283,7 @@ export class PlayerOptionsBuilder {
       this.buildCaptions(captionsResponse, translations),
       this.buildStoryboard(storyboardsResponse),
       this.buildChapters(chaptersResponse),
-      playerSettingsResponse.json() as Promise<PlayerVideoSettings>
+      parseOptionalJSONResponse<PlayerVideoSettings>(playerSettingsResponse, { theme: config.defaults.player.theme })
     ])
 
     const nsfwWarn = isVideoNSFWWarnedForUser(video, config, null) || isVideoNSFWHiddenForUser(video, config, null)
@@ -321,6 +323,8 @@ export class PlayerOptionsBuilder {
           blur: nsfwBlur
         }
         : undefined,
+
+      commercialContent: video.commercialContent?.id,
 
       thumbnails: video.thumbnails,
 
@@ -363,7 +367,7 @@ export class PlayerOptionsBuilder {
   }
 
   private async buildStoryboard (storyboardsResponse: Response) {
-    const { storyboards } = await storyboardsResponse.json() as { storyboards: Storyboard[] }
+    const { storyboards } = await parseOptionalJSONResponse<{ storyboards: Storyboard[] }>(storyboardsResponse, { storyboards: [] })
     if (!storyboards || storyboards.length === 0) return undefined
 
     return {
@@ -375,7 +379,7 @@ export class PlayerOptionsBuilder {
   }
 
   private async buildChapters (chaptersResponse: Response) {
-    const { chapters } = await chaptersResponse.json() as { chapters: VideoChapter[] }
+    const { chapters } = await parseOptionalJSONResponse<{ chapters: VideoChapter[] }>(chaptersResponse, { chapters: [] })
 
     return chapters
   }
@@ -453,18 +457,14 @@ export class PlayerOptionsBuilder {
   // ---------------------------------------------------------------------------
 
   private async buildCaptions (captionsResponse: Response, translations: Translations): Promise<VideoJSCaption[]> {
-    if (captionsResponse.ok) {
-      const { data } = await captionsResponse.json()
+    const { data } = await parseOptionalJSONResponse<ResultList<VideoCaption>>(captionsResponse, { total: 0, data: [] })
 
-      return data.map((c: VideoCaption) => ({
-        label: peertubeTranslate(c.language.label, translations),
-        language: c.language.id,
-        automaticallyGenerated: c.automaticallyGenerated,
-        src: c.fileUrl
-      }))
-    }
-
-    return []
+    return data.map(c => ({
+      label: peertubeTranslate(c.language.label, translations),
+      language: c.language.id,
+      automaticallyGenerated: c.automaticallyGenerated,
+      src: c.fileUrl
+    }))
   }
 
   // ---------------------------------------------------------------------------
@@ -491,7 +491,7 @@ export class PlayerOptionsBuilder {
       title,
       description,
       avatarUrl: title && avatar
-        ? avatar.path
+        ? avatar.fileUrl
         : undefined
     }
   }

@@ -1,4 +1,5 @@
 import { ContextType } from '../activitypub/context.js'
+import { VideoAutomaticTagsTrigger } from '../moderation/video-automatic-tags-trigger.type.js'
 import { VideoFileStreamType, VideoStateType } from '../videos/index.js'
 import { VideoStudioTaskCut } from '../videos/studio/index.js'
 import { SendEmailOptions } from './emailer.model.js'
@@ -26,10 +27,13 @@ export type JobType =
   | 'move-to-file-system'
   | 'move-to-object-storage'
   | 'notify'
+  | 'regenerate-playlist-thumbnails'
   | 'transcoding-job-builder'
   | 'video-channel-import'
   | 'video-file-import'
+  | 'video-files-lifecycle'
   | 'video-import'
+  | 'video-duplicate'
   | 'video-live-ending'
   | 'video-redundancy'
   | 'video-studio-edition'
@@ -110,6 +114,10 @@ interface VideoImportAbstractPayload {
   preventException: boolean
   videoImportId: number
   generateTranscription: boolean
+
+  fromChannelImport?: boolean
+
+  ignoreMaxAttempts?: boolean
 }
 
 export interface VideoImportYoutubeDLPayload extends VideoImportAbstractPayload {
@@ -120,7 +128,10 @@ export interface VideoImportYoutubeDLPayload extends VideoImportAbstractPayload 
 
 export interface VideoImportTorrentPayload extends VideoImportAbstractPayload {
   type: VideoImportTorrentPayloadType
-  torrentPath: string | null // null if magnet URI
+
+  // Both null if magnet URI
+  torrentPath: string | null
+  torrentStagingKey?: string // The torrent file is in object storage staging instead of `torrentPath`
 }
 
 export type VideoImportPayload = VideoImportYoutubeDLPayload | VideoImportTorrentPayload
@@ -193,7 +204,13 @@ export type VideoTranscodingPayload =
   | MergeAudioTranscodingPayload
 
 export interface VideoLiveEndingPayload {
-  videoId: number
+  // Deprecated: use `videoUUID` instead
+  // Remove in PeerTube v9.2
+  videoId?: number
+
+  // Not set by the jobs created by previous versions
+  videoUUID?: string
+
   publishedAt: string
   liveSessionId: number
   streamingPlaylistId: number
@@ -207,7 +224,12 @@ export interface ActorKeysPayload {
 
 // ---------------------------------------------------------------------------
 
-export type MoveStoragePayload = MoveVideoStoragePayload | MoveCaptionPayload
+export type MoveStoragePayload =
+  | MoveVideoStoragePayload
+  | MoveCaptionPayload
+  | MoveActorImagesPayload
+  | MoveUploadImagePayload
+  | MoveVideoPlaylistPayload
 
 export interface MoveVideoStoragePayload {
   videoUUID: string
@@ -221,12 +243,45 @@ export interface MoveCaptionPayload {
   captionId: number
 }
 
+// All the avatars and banners of an actor, so the actor is federated only once
+export interface MoveActorImagesPayload {
+  actorId: number
+}
+
+export interface MoveUploadImagePayload {
+  uploadImageId: number
+}
+
+export interface MoveVideoPlaylistPayload {
+  videoPlaylistId: number
+}
+
 export function isMoveVideoStoragePayload (payload: any): payload is MoveVideoStoragePayload {
   return 'videoUUID' in payload
 }
 
 export function isMoveCaptionPayload (payload: any): payload is MoveCaptionPayload {
   return 'captionId' in payload
+}
+
+export function isMoveActorImagesPayload (payload: any): payload is MoveActorImagesPayload {
+  return 'actorId' in payload
+}
+
+export function isMoveUploadImagePayload (payload: any): payload is MoveUploadImagePayload {
+  return 'uploadImageId' in payload
+}
+
+export function isMoveVideoPlaylistPayload (payload: any): payload is MoveVideoPlaylistPayload {
+  return 'videoPlaylistId' in payload
+}
+
+// ---------------------------------------------------------------------------
+
+export interface VideoFilesLifecyclePayload {
+  videoUUID: string
+
+  policyName: string
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +337,29 @@ export type VideoStudioTaskPayload =
 export interface VideoStudioEditionPayload {
   videoUUID: string
   tasks: VideoStudioTaskPayload[]
+
+  // Task files are staged in object storage: their `file` option is a staging key instead of a local path
+  taskFilesStaged?: boolean
+
+  isDuplicate?: boolean
+}
+
+export interface VideoDuplicatePayload {
+  videoUUID: string
+  sourceVideoUUID: string
+
+  // 'max-quality': the max quality files are copied as web video files, without torrent nor original file
+  // 'all': all the files are copied
+  filesToCopy: 'max-quality' | 'all'
+
+  // Additional job after duplication
+  studio?: {
+    tasks: VideoStudioTaskPayload[]
+    taskFilesStaged: boolean
+
+    // The studio tasks were validated against these files
+    sourceFilenames: string[]
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -296,6 +374,7 @@ export interface VideoChannelImportPayload {
 export interface AfterVideoChannelImportPayload {
   channelSyncId: number
   buildJobErrors: number
+  rateLimited?: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -355,12 +434,22 @@ export interface CreateUserExportPayload {
 
 export interface ImportUserArchivePayload {
   userImportId: number
+
+  // The archive is in object storage staging instead of the persistent temporary directory
+  stagingKey?: string
 }
 
 // ---------------------------------------------------------------------------
 
 export interface VideoTranscriptionPayload {
   videoUUID: string
+}
+
+// ---------------------------------------------------------------------------
+
+export interface RegeneratePlaylistThumbnailsPayload {
+  // The video became visible or hidden for anonymous users
+  videoId: number
 }
 
 // ---------------------------------------------------------------------------
@@ -386,4 +475,10 @@ export interface BuildObjectAutomaticTagsPayload {
 
   // Only supported for comments
   notify: boolean | null
+
+  // Only supported for videos, passed to the plugin auto taggers
+  trigger?: VideoAutomaticTagsTrigger | null
+
+  // Only supported for videos: federate the video once its tags are built and the moderation (if any) is applied
+  federate?: boolean
 }

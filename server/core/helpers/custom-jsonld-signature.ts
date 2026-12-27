@@ -1,8 +1,9 @@
 import jsonld from 'jsonld'
+import { LRUCache } from 'lru-cache'
+import { REQUEST_TIMEOUTS } from '../initializers/constants.js'
 import { ACTIVITY_STREAMS_CONTEXT } from './jsonld-contexts/activitystreams-context.js'
 import { createLogger } from './logger.js'
 import { doJSONRequest } from './requests.js'
-import { REQUEST_TIMEOUTS } from '../initializers/constants.js'
 
 const logger = createLogger()
 
@@ -61,8 +62,29 @@ const STATIC_CACHE = {
   }
 }
 
-const REMOTE_CONTEXT_CACHE_MAX_ENTRIES = 100
-const remoteContextCache = new Map<string, any>()
+export type JsonLDRemoteContexts = Record<string, any>
+
+export function isPinnedJsonLDContext (url: string) {
+  return Object.hasOwn(STATIC_CACHE, url)
+}
+
+export function buildUntrustedJsonLDDocumentLoader (remoteContexts: JsonLDRemoteContexts = {}) {
+  return (url: string) => {
+    let document: any
+
+    if (Object.hasOwn(STATIC_CACHE, url)) document = STATIC_CACHE[url]
+    else if (Object.hasOwn(remoteContexts, url)) document = remoteContexts[url]
+    else return Promise.reject(new Error(`JSON-LD document ${url} is neither pinned nor prefetched`))
+
+    return Promise.resolve({ contextUrl: null, document, documentUrl: url })
+  }
+}
+
+// Default document loader, only used to process our own objects
+const remoteContextCache = new LRUCache<string, any>({
+  max: 100,
+  ttl: 3600 * 1000 // 1 hour
+})
 ;(jsonld as any).documentLoader = async (url: string) => {
   if (url in STATIC_CACHE) {
     return {
@@ -84,9 +106,7 @@ const remoteContextCache = new Map<string, any>()
 
   const remoteDoc = { contextUrl: null, document: body, documentUrl: url }
 
-  if (remoteContextCache.size < REMOTE_CONTEXT_CACHE_MAX_ENTRIES) {
-    remoteContextCache.set(url, remoteDoc)
-  }
+  remoteContextCache.set(url, remoteDoc)
 
   return remoteDoc
 }
